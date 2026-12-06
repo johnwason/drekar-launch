@@ -21,6 +21,16 @@ import uuid
 import jinja2
 import drekar_launch_process
 
+
+
+def _echo(text, stream):
+    """Write a task's output to the terminal. Characters the terminal's encoding cannot show (for example on a
+    Windows console using cp1252) are replaced instead of raising UnicodeEncodeError."""
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        stream.write(text.encode(encoding, errors="replace").decode(encoding))
 
 class DrekarTask(NamedTuple):
     name: str
@@ -60,7 +70,7 @@ class DrekarProcess:
         s = self.task_launch
         stdout_log_fname = self.log_dir.joinpath(f"{s.name}.log")
         stderr_log_fname = self.log_dir.joinpath(f"{s.name}.stderr.log")
-        with open(stdout_log_fname,"w") as stdout_log, open(stderr_log_fname,"w") as stderr_log:
+        with open(stdout_log_fname,"w",encoding="utf-8") as stdout_log, open(stderr_log_fname,"w",encoding="utf-8") as stderr_log:
             if s.start_delay > 0:
                 stderr_log.write(f"Delaying starting {s.name} for {s.start_delay} seconds...\n")
                 with suppress(asyncio.TimeoutError):
@@ -92,7 +102,7 @@ class DrekarProcess:
                                 stderr_log.flush()
                                 stderr_read_task = asyncio.ensure_future(self._process.stderr.readline())
                                 if self.screen:
-                                    print(f"[{self.task_launch.name}]  " + stderr_text,end="",file=sys.stderr)
+                                    _echo(f"[{self.task_launch.name}]  " + stderr_text, sys.stderr)
                         if stdout_read_task in done:
                             stdout_line = await stdout_read_task
                             if len(stdout_line) == 0:
@@ -103,7 +113,7 @@ class DrekarProcess:
                                 stdout_log.flush()
                                 stdout_read_task = asyncio.ensure_future(self._process.stdout.readline())
                                 if self.screen:
-                                    print(f"[{self.task_launch.name}]  " + stdout_text,end="",file=sys.stdout)
+                                    _echo(f"[{self.task_launch.name}]  " + stdout_text, sys.stdout)
                         if stdout_read_task is None and stderr_read_task is None:
                             break
                     await self._process.wait()
@@ -774,7 +784,7 @@ if sys.platform == "linux":
 def _read_env_file(env_file):
     """Read NAME=value lines. Blank lines and comments (starting with #) are ignored."""
     env = dict()
-    with open(env_file, "r") as f:
+    with open(env_file, "r", encoding="utf-8") as f:
         for env_line in f:
             env_line = env_line.strip()
             if not env_line or env_line.startswith("#"):

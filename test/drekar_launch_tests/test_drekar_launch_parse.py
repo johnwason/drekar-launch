@@ -62,3 +62,13 @@ def test_non_utf8_output(tmp_path):
     log = (tmp_path / "bad_output.log").read_text(encoding="utf-8")
     assert "bad � byte" in log
     assert "after" in log
+
+
+def test_echo_unencodable():
+    """Output the terminal cannot encode (a Windows console using cp1252) is shown with replacement characters"""
+    import io
+    buf = io.BytesIO()
+    stream = io.TextIOWrapper(buf, encoding="cp1252", newline="\n")
+    drekar_launch._echo("[task]  bad \ufffd byte\n", stream)
+    stream.flush()
+    assert buf.getvalue() == b"[task]  bad ? byte\n"
