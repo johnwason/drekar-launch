@@ -637,6 +637,11 @@ if sys.platform == "linux":
         def create_launcher_cgroup(self):
             if not self.cgroupv2_supported():
                 return
+            if self.cgroup_parent_path is None:
+                # This process is in the root cgroup ("0::/" in /proc/self/cgroup), for example in a container
+                # without a cgroup namespace: there is no cgroup to create the launcher scope in. The tasks are
+                # stopped by process instead.
+                return
             
             # create a new cgroup scope for this launcher with the name drekar-launch-{random_uuid}.scope
             try:
