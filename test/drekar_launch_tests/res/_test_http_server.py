@@ -24,7 +24,7 @@ class MyHTTPRequestHandler(http_server.BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
-server=http_server.HTTPServer(('',port), 
+server=http_server.HTTPServer(('127.0.0.1',port), 
         MyHTTPRequestHandler)
 
 def shutdown_server():

@@ -7,90 +7,33 @@ on:
     types:
       - created
   workflow_dispatch:
-    
-jobs:
-  ubuntu_test:
-    strategy:
-      matrix:
-        runs-on: [ubuntu-20.04, ubuntu-22.04]
-    runs-on: ${{ matrix.runs-on }}
-    steps:
-    - uses: actions/checkout@v3
-    - name: apt
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y python3 python3-pip curl python3-setuptools python3-wheel python3-pytest
-    - name: pip
-      run: |
-        python3 -m pip install --upgrade pip
-        python3 -m pip install .[test]
-    - name: allow cgroup
-      run : |
-        sudo chown -R $(id -un):$(id -gn) /sys/fs/cgroup/system.slice/runner-provisioner.service || true
-    - name: test
-      run: |
-        python3 -m pytest -s
-  ubuntu_test_unstable:
-    runs-on: ubuntu-20.04
-    steps:
-    - uses: actions/checkout@v3
-    - name: apt
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y python3 python3-pip curl
-    - name: pip
-      run: |
-        pip3 install git+https://github.com/johnwason/drekar-launch-process.git
-        pip3 install .[test]
-    - name: test
-      run: |
-        python3 -m pytest -s
-  windows_test:
-    runs-on: windows-2022
-    steps:
-    - uses: actions/checkout@v3
-    - name: pip
-      run: |
-        pip install .[test]
-    - name: test
-      run: |
-        python -m pytest -s
-  windows_test_unstable:
-    runs-on: windows-2022
-    steps:
-    - uses: actions/checkout@v3
-    - name: pip
-      run: |
-        pip install git+https://github.com/johnwason/drekar-launch-process.git
-        pip install .[test]
-    - name: test
-      run: |
-        python -m pytest -s
-  macos_test:
-    runs-on: macos-latest
-    steps:
-    - uses: actions/checkout@v3
-    - uses: actions/setup-python@v4
-      with:
-        python-version: '3.10'
-    - name: pip
-      run: |
-        python -m pip install git+https://github.com/johnwason/drekar-launch-process.git
-        python -m pip install .[test]
-    - name: test
-      run: |
-        python -m pytest -s
-  macos_test_unstable:
-    runs-on: macos-latest
-    steps:
-    - uses: actions/checkout@v3
-    - uses: actions/setup-python@v4
-      with:
-        python-version: '3.10'
-    - name: pip
-      run: |
-        python -m pip install .[test]
-    - name: test
-      run: |
-        python -m pytest -s
 
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, windows-latest, macos-latest]
+        python-version: ['3.9', '3.14']
+        # unstable: the latest drekar-launch-process from git instead of PyPI
+        unstable: [false]
+        include:
+          - {os: ubuntu-24.04, python-version: '3.14', unstable: true}
+          - {os: windows-latest, python-version: '3.14', unstable: true}
+          - {os: macos-latest, python-version: '3.14', unstable: true}
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python-version }}
+    - name: Install drekar-launch-process from git
+      if: matrix.unstable
+      run: python -m pip install git+https://github.com/johnwason/drekar-launch-process.git
+    - name: Install
+      run: python -m pip install .[test]
+    - name: Allow cgroup
+      if: runner.os == 'Linux'
+      run: sudo chown -R $(id -un):$(id -gn) /sys/fs/cgroup/system.slice/runner-provisioner.service || true
+    - name: Test
+      run: python -m pytest -s

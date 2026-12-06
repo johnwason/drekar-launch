@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import sys
 import time
-import appdirs
+import platformdirs
 import shutil
 
 if sys.platform == "win32":
@@ -50,6 +50,21 @@ def _send_shutdown_signal(proc):
     else:
         proc.send_signal(subprocess.signal.SIGINT)
 
+def _wait_servers_ready(proc, ports, timeout=60):
+    import json
+    import urllib.request
+    t_end = time.time() + timeout
+    for port in ports:
+        while True:
+            assert proc.poll() is None, "drekar-launch exited"
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/test_data.json", timeout=2) as f:
+                    assert json.loads(f.read())["port"] == port
+                break
+            except OSError:
+                assert time.time() < t_end, f"The server on port {port} did not start"
+                time.sleep(0.5)
+
 def _wait_proc_exit(proc):
     try:
         proc.wait(timeout=10)
@@ -61,7 +76,7 @@ def _assert_proc_returncode(proc):
     assert proc.returncode == 0, f"Process return code is {proc.returncode}"
 
 def _get_logdir_base(name):
-    log_dir = Path(appdirs.user_log_dir(appname="drekar-launch")).joinpath(name)
+    log_dir = Path(platformdirs.user_log_dir(appname="drekar-launch")).joinpath(name)
     print("Log dir is ", log_dir)
     return log_dir
 
@@ -93,9 +108,8 @@ def test_services():
     _clear_logs("test_drekar_launch")
     launch_proc = _launch_http_servers()
 
-    # TODO: check servers status
-
-    time.sleep(5)
+    # Wait until both servers answer: starting Python can take several seconds on CI runners
+    _wait_servers_ready(launch_proc, [8210, 8211])
 
     _send_shutdown_signal(launch_proc)
     print("Sent shutdown")

@@ -1,6 +1,5 @@
 import argparse
 from contextlib import suppress
-from ctypes import ArgumentError
 import asyncio
 import gc
 import importlib
@@ -10,7 +9,7 @@ from typing import NamedTuple, List, Dict
 from enum import Enum
 import threading
 import traceback
-import appdirs
+import platformdirs
 from pathlib import Path
 import sys
 from datetime import datetime
@@ -22,6 +21,16 @@ import uuid
 import jinja2
 import drekar_launch_process
 
+
+
+def _echo(text, stream):
+    """Write a task's output to the terminal. Characters the terminal's encoding cannot show (for example on a
+    Windows console using cp1252) are replaced instead of raising UnicodeEncodeError."""
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        stream.write(text.encode(encoding, errors="replace").decode(encoding))
 
 class DrekarTask(NamedTuple):
     name: str
@@ -61,7 +70,7 @@ class DrekarProcess:
         s = self.task_launch
         stdout_log_fname = self.log_dir.joinpath(f"{s.name}.log")
         stderr_log_fname = self.log_dir.joinpath(f"{s.name}.stderr.log")
-        with open(stdout_log_fname,"w") as stdout_log, open(stderr_log_fname,"w") as stderr_log:
+        with open(stdout_log_fname,"w",encoding="utf-8") as stdout_log, open(stderr_log_fname,"w",encoding="utf-8") as stderr_log:
             if s.start_delay > 0:
                 stderr_log.write(f"Delaying starting {s.name} for {s.start_delay} seconds...\n")
                 with suppress(asyncio.TimeoutError):
@@ -72,7 +81,6 @@ class DrekarProcess:
                 try:
                     self.parent.process_state_changed(s.name,ProcessState.START_PENDING)
                     stderr_log.write(f"Starting process {s.name}...\n")
-                    python_exe = sys.executable
                     self._process = await create_subprocess_exec(s.program, s.args, s.environment, s.cwd, self.parent.cgroup)
                     # print(f"process pid: {self._process.pid}")
                     stderr_log.write(f"Process {s.name} started\n\n")                   
@@ -89,21 +97,23 @@ class DrekarProcess:
                             if len(stderr_line) == 0:
                                 stderr_read_task = None
                             else:
-                                stderr_log.write(stderr_line.decode("utf-8")) 
+                                stderr_text = stderr_line.decode("utf-8", errors="replace")
+                                stderr_log.write(stderr_text)
                                 stderr_log.flush()
                                 stderr_read_task = asyncio.ensure_future(self._process.stderr.readline())
                                 if self.screen:
-                                    print(f"[{self.task_launch.name}]  " + stderr_line.decode("utf-8"),end="",file=sys.stderr)
+                                    _echo(f"[{self.task_launch.name}]  " + stderr_text, sys.stderr)
                         if stdout_read_task in done:
                             stdout_line = await stdout_read_task
                             if len(stdout_line) == 0:
                                 stdout_read_task = None
                             else:
-                                stdout_log.write(stdout_line.decode("utf-8"))
+                                stdout_text = stdout_line.decode("utf-8", errors="replace")
+                                stdout_log.write(stdout_text)
                                 stdout_log.flush()
                                 stdout_read_task = asyncio.ensure_future(self._process.stdout.readline())
                                 if self.screen:
-                                    print(f"[{self.task_launch.name}]  " + stdout_line.decode("utf-8"),end="",file=sys.stdout)
+                                    _echo(f"[{self.task_launch.name}]  " + stdout_text, sys.stdout)
                         if stdout_read_task is None and stderr_read_task is None:
                             break
                     await self._process.wait()
@@ -191,7 +201,7 @@ class DrekarCore:
             try:
                 s = self.task_launches[name]
             except KeyError:
-                raise ArgumentError(f"Invalid service requested: {name}")
+                raise ValueError(f"Invalid task requested: {name}")
             if name not in self._subprocesses:
                 self._do_start(s)
 
@@ -257,8 +267,8 @@ class DrekarCore:
                             traceback.print_exc()
                         
             if running_count != 0:
-                print("Sending processes still running SIGKILL")                
-                time.sleep(2)               
+                print("Sending processes still running SIGKILL")
+                await asyncio.sleep(2)               
 
             #self._loop.stop()
         except:
@@ -338,10 +348,11 @@ class DrekarSubprocessImpl:
             else:
                 subprocess_impl_win32.win32_send_job_wm_close(self._job_handle)
         else:
-            import signal
             pid = self._process.pid
-            pgid = os.getpgid(pid)
-            os.killpg(pgid, signal.SIGINT)
+            # The process may have exited already
+            with suppress(ProcessLookupError):
+                pgid = os.getpgid(pid)
+                os.killpg(pgid, signal.SIGINT)
 
     def close(self):
         if sys.platform == "win32":            
@@ -358,6 +369,28 @@ class DrekarSubprocessImpl:
 
 if sys.platform == "win32":
     import ctypes.wintypes
+
+    # Private instances of the DLLs, so the function types set here do not affect other users of ctypes.windll.
+    # Handles are pointer sized: without restype and argtypes, ctypes would truncate them to 32 bit ints.
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _HANDLE = ctypes.wintypes.HANDLE
+    _DWORD = ctypes.wintypes.DWORD
+    _kernel32.CreateJobObjectW.restype = _HANDLE
+    _kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    _kernel32.OpenProcess.restype = _HANDLE
+    _kernel32.OpenProcess.argtypes = [_DWORD, ctypes.wintypes.BOOL, _DWORD]
+    _kernel32.OpenThread.restype = _HANDLE
+    _kernel32.OpenThread.argtypes = [_DWORD, ctypes.wintypes.BOOL, _DWORD]
+    _kernel32.CreateToolhelp32Snapshot.restype = _HANDLE
+    _kernel32.CreateToolhelp32Snapshot.argtypes = [_DWORD, _DWORD]
+    _kernel32.QueryInformationJobObject.argtypes = [_HANDLE, ctypes.c_int, ctypes.c_void_p, _DWORD, ctypes.c_void_p]
+    _kernel32.SetInformationJobObject.argtypes = [_HANDLE, ctypes.c_int, ctypes.c_void_p, _DWORD]
+    _kernel32.AssignProcessToJobObject.argtypes = [_HANDLE, _HANDLE]
+    _kernel32.CloseHandle.argtypes = [_HANDLE]
+    _kernel32.ResumeThread.argtypes = [_HANDLE]
+    _kernel32.Thread32First.argtypes = [_HANDLE, ctypes.c_void_p]
+    _kernel32.Thread32Next.argtypes = [_HANDLE, ctypes.c_void_p]
+    _kernel32.GenerateConsoleCtrlEvent.argtypes = [_DWORD, _DWORD]
     class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
         _fields_ = [
                 ('PerProcessUserTimeLimit', ctypes.wintypes.LARGE_INTEGER),
@@ -428,41 +461,43 @@ if sys.platform == "win32":
         WM_CLOSE = 16
 
         def win32_create_job_object():
-            job = ctypes.windll.kernel32.CreateJobObjectW(None, None)
+            job = _kernel32.CreateJobObjectW(None, None)
+            assert job, "Internal error, could not create win32 job object"
             job_limits = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-            res = ctypes.windll.kernel32.QueryInformationJobObject(job, subprocess_impl_win32.JobObjectExtendedLimitInformation, ctypes.pointer(job_limits), ctypes.sizeof(job_limits), None)
-            assert "Internal error, could not query win32 job object information"
+            res = _kernel32.QueryInformationJobObject(job, subprocess_impl_win32.JobObjectExtendedLimitInformation, ctypes.pointer(job_limits), ctypes.sizeof(job_limits), None)
+            assert res, "Internal error, could not query win32 job object information"
             job_limits.BasicLimitInformation.LimitFlags |= subprocess_impl_win32.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            res = ctypes.windll.kernel32.SetInformationJobObject(job, subprocess_impl_win32.JobObjectExtendedLimitInformation, ctypes.pointer(job_limits), ctypes.sizeof(job_limits))
+            res = _kernel32.SetInformationJobObject(job, subprocess_impl_win32.JobObjectExtendedLimitInformation, ctypes.pointer(job_limits), ctypes.sizeof(job_limits))
             assert res, "Internal error, could not set win32 job object information"
-            #current_process = ctypes.windll.kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, ctypes.windll.kernel32.GetCurrentProcessId())
-            #res = ctypes.windll.kernel32.AssignProcessToJobObject(job, current_process)
+            #current_process = _kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, _kernel32.GetCurrentProcessId())
+            #res = _kernel32.AssignProcessToJobObject(job, current_process)
             #assert res, "Internal error, could not assign win32 process to job"
             return job
 
         def win32_attach_job_and_resume_process(asyncio_process, job):
             
-            h = ctypes.windll.kernel32.OpenProcess(subprocess_impl_win32.PROCESS_SET_QUOTA | subprocess_impl_win32.PROCESS_TERMINATE, False, asyncio_process.pid)
-            res = ctypes.windll.kernel32.AssignProcessToJobObject(job, h)
+            h = _kernel32.OpenProcess(subprocess_impl_win32.PROCESS_SET_QUOTA | subprocess_impl_win32.PROCESS_TERMINATE, False, asyncio_process.pid)
+            assert h, "Internal error, could not open win32 process"
+            res = _kernel32.AssignProcessToJobObject(job, h)
             assert res, "Internal error, could not assign win32 process to job"
-            ctypes.windll.kernel32.CloseHandle(h)
+            _kernel32.CloseHandle(h)
 
             subprocess_impl_win32.win32_resume_process(asyncio_process.pid)
 
         def win32_close_job_object(handle):
             if handle is None:
                 return
-            ctypes.windll.kernel32.CloseHandle(handle)
+            _kernel32.CloseHandle(handle)
 
         def win32_get_thread_ids(pid):
 
             thread_ids = []
 
-            hThreadSnap = ctypes.windll.kernel32.CreateToolhelp32Snapshot(subprocess_impl_win32.TH32CS_SNAPTHREAD, pid)
+            hThreadSnap = _kernel32.CreateToolhelp32Snapshot(subprocess_impl_win32.TH32CS_SNAPTHREAD, pid)
             try:
                 te32 = _THREADENTRY32()
                 te32.dwSize = ctypes.sizeof(_THREADENTRY32)
-                if ctypes.windll.kernel32.Thread32First(hThreadSnap, ctypes.byref(te32)) == 0:
+                if _kernel32.Thread32First(hThreadSnap, ctypes.byref(te32)) == 0:
                     pass
 
                 else:
@@ -470,22 +505,22 @@ if sys.platform == "win32":
                         if pid == te32.th32OwnerProcessID:
                             thread_ids.append(te32.th32ThreadID)
 
-                        if ctypes.windll.kernel32.Thread32Next(hThreadSnap, ctypes.byref(te32)) == 0:
+                        if _kernel32.Thread32Next(hThreadSnap, ctypes.byref(te32)) == 0:
                             break
             finally:
-                ctypes.windll.kernel32.CloseHandle(hThreadSnap)
+                _kernel32.CloseHandle(hThreadSnap)
             return sorted(thread_ids)
 
         def win32_resume_process(pid):
             thread_ids = subprocess_impl_win32.win32_get_thread_ids(pid)
             for thread_id in thread_ids:
-                thread_h = ctypes.windll.kernel32.OpenThread(subprocess_impl_win32.THREAD_SUSPEND_RESUME, False, thread_id)
-                ctypes.windll.kernel32.ResumeThread(thread_h)
-                ctypes.windll.kernel32.CloseHandle(thread_h)
+                thread_h = _kernel32.OpenThread(subprocess_impl_win32.THREAD_SUSPEND_RESUME, False, thread_id)
+                _kernel32.ResumeThread(thread_h)
+                _kernel32.CloseHandle(thread_h)
 
         def win32_send_job_wm_close(job):
             win32_thread_info = _JOBOBJECT_BASIC_PROCESS_ID_LIST()
-            res = ctypes.windll.kernel32.QueryInformationJobObject(job, subprocess_impl_win32.JobObjectBasicProcessIdList, ctypes.pointer(win32_thread_info), ctypes.sizeof(win32_thread_info), None)
+            res = _kernel32.QueryInformationJobObject(job, subprocess_impl_win32.JobObjectBasicProcessIdList, ctypes.pointer(win32_thread_info), ctypes.sizeof(win32_thread_info), None)
             if not res:
                 return
             pids = []
@@ -529,12 +564,12 @@ if sys.platform == "win32":
             def worker(hWnd, lParam):
                 process_id = ctypes.wintypes.DWORD()
                 ctypes.windll.user32.GetWindowThreadProcessId(hWnd,ctypes.byref(process_id))
-                if lParam == process_id.value:
+                if process_id.value in pids:
                     hwnds.append(hWnd)
                 return True
             
             cb_worker = subprocess_impl_win32.WNDENUMPROC(worker)
-            if not ctypes.windll.user32.EnumWindows(cb_worker, pids[0]):
+            if not ctypes.windll.user32.EnumWindows(cb_worker, 0):
                 return hwnds
             
             # Filter out windows that are children of other windows
@@ -554,7 +589,7 @@ if sys.platform == "win32":
                 for p in pid:
                     subprocess_impl_win32._win32_send_ctrl_c_event(p)
                 return
-            ctypes.windll.kernel32.GenerateConsoleCtrlEvent(0,pid)
+            _kernel32.GenerateConsoleCtrlEvent(0,pid)
 
 if sys.platform == "linux":
 
@@ -746,6 +781,19 @@ if sys.platform == "linux":
         _linux_cgroupv2_launch_scope.close_cgroup_path(Path(parent_cgroup_path))
 
 
+def _read_env_file(env_file):
+    """Read NAME=value lines. Blank lines and comments (starting with #) are ignored."""
+    env = dict()
+    with open(env_file, "r", encoding="utf-8") as f:
+        for env_line in f:
+            env_line = env_line.strip()
+            if not env_line or env_line.startswith("#"):
+                continue
+            env_line_split = env_line.split("=", 1)
+            if len(env_line_split) == 2:
+                env[env_line_split[0].strip()] = env_line_split[1]
+    return env
+
 def parse_task_launch_from_yaml(yaml_dict, cwd):
     # parse yaml_dict into DrekarTask tuple
     name = yaml_dict["name"]
@@ -767,31 +815,19 @@ def parse_task_launch_from_yaml(yaml_dict, cwd):
     restart_backoff = yaml_dict.get("restart-backoff", 5)
     tags = yaml_dict.get("tags", [])
     env = os.environ.copy()
-    env.update(yaml_dict.get("environment", {}))
     start_delay = yaml_dict.get("start-delay", 0)
     quit_on_terminate = yaml_dict.get("quit-on-terminate", False)
 
+    # The environment: the current environment, overridden by the env-file, overridden by environment
     if "env-file" in yaml_dict:
-        env_file = yaml_dict["env-file"]
-        with open(env_file, "r") as f:
-            env = dict()
-            env_line = f.readline()
-            while env_line:
-                env_line = env_line.strip()
-                if env_line:
-                    # handle comments
-                    if env_line[0] == "#":
-                        # remove trailing comment
-                        env_line = env_line.split("#", 1)[0]
-                    env_line_split = env_line.split("=", 1)
-                    if len(env_line_split) == 2:
-                        env[env_line_split[0]] = env_line_split[1]
-                env_line = f.readline()
+        env.update(_read_env_file(yaml_dict["env-file"]))
+    env.update({str(k): str(v) for k, v in yaml_dict.get("environment", {}).items()})
 
     if(Path(program).name == program):
-        program = shutil.which(program, path=env["PATH"])
-        if program is None:
+        program_path = shutil.which(program, path=env.get("PATH", os.defpath))
+        if program_path is None:
             raise Exception("Could not find program: {}".format(program))
+        program = program_path
 
     return DrekarTask(
         name=name,
@@ -926,12 +962,12 @@ def main():
 
     core = None
     try:
-        parser = argparse.ArgumentParser("PyRI Core Launcher")
+        parser = argparse.ArgumentParser("drekar-launch")
         parser.add_argument("--config", type=str, default=None, help="Configuration file")
         parser.add_argument("--config-j2", type=str, default=None, help="Configuration file (jinja2 template)")
         parser.add_argument("--cwd", type=str, default=".", help="Working directory")
         parser.add_argument("--name", type=str, default=None, help="Name of the launch")
-        parser.add_argument("--quiet", action="store_true", help="Echo output to screen")
+        parser.add_argument("--quiet", action="store_true", help="Do not echo the output of the tasks to the terminal")
         parser.add_argument("--gui", action="store_true", help="Run GUI")
 
         parser_results, remaining_args = parser.parse_known_args()
@@ -958,14 +994,14 @@ def main():
             name = "drekar-launch"
 
         timestamp = datetime.now().strftime("-%Y-%m-%d--%H-%M-%S")
-        log_dir = Path(appdirs.user_log_dir(appname="drekar-launch")).joinpath(name).joinpath(name + timestamp)
+        log_dir = Path(platformdirs.user_log_dir(appname="drekar-launch")).joinpath(name).joinpath(name + timestamp)
         log_dir.mkdir(parents=True, exist_ok=True)
         
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)        
                         
         exit_event = asyncio.Event()
-        core = DrekarCore(parser_results.name, task_launch, exit_event, log_dir, not parser_results.quiet, loop)
+        core = DrekarCore(name, task_launch, exit_event, log_dir, not parser_results.quiet, loop)
         gui = None
         if parser_results.gui:
             gui = DrekarGui(name, core, exit_event)
