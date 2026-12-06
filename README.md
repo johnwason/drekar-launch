@@ -61,7 +61,8 @@ launch. The following fields are used to configure the launch of each task:
 * `quit-on-terminate` (optional): If `true`, all processes will exit if the process exits
 * `tags` (optional): Unused
 * `environment` (optional): Key/value pairs to add to environment
-* `env-file` (optional): File of environmental variable to override the environment
+* `env-file` (optional): File of environment variables (`NAME=value` lines; `#` starts a comment line) that override
+  the current environment. Values in `environment` override both.
 
 `drekar-launch` by default will load `drekar-launch.yaml` in the current directory. To run with default settings,
 simply call `drekar-launch`.
@@ -89,8 +90,11 @@ python -m drekar_launch
 Drekar Launch saves the output to log files located in the following locations:
 
 * Windows: `%LOCALAPPDATA%\drekar-launch\drekar-launch\Logs`
-* Linux: `$HOME/.cache/SuperApp/log`
-* Mac OS: `$HOME//Library/Logs/drekar-launch`
+* Linux: `$HOME/.local/state/drekar-launch/log` (or `$XDG_STATE_HOME/drekar-launch/log`)
+* Mac OS: `$HOME/Library/Logs/drekar-launch`
+
+Each run has its own directory, `<launch name>/<launch name>-<date and time>`. Versions before 0.1.5 used
+`$HOME/.cache/drekar-launch/log` on Linux.
 
 Logs should be periodically cleaned if too much disk space is used.
 
@@ -99,7 +103,7 @@ Logs should be periodically cleaned if too much disk space is used.
 Jinja2 Templates can be used to generate configurations that fill in values at runtime or even include other
 templates. See the Jinja2 documentation (https://jinja.palletsprojects.com/) for more information on using templates.
 
-Four variables are available in the template:
+Five variables are available in the template:
 
 * `configpath`: Absolute path to the configuration file
 * `configdir`: Directory containing the configuration file
