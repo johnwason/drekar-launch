@@ -25,12 +25,15 @@ import drekar_launch_process
 
 def _echo(text, stream):
     """Write a task's output to the terminal. Characters the terminal's encoding cannot show (for example on a
-    Windows console using cp1252) are replaced instead of raising UnicodeEncodeError."""
+    Windows console using cp1252) are replaced instead of raising UnicodeEncodeError. The stream is flushed: when it
+    is not a terminal (a file, a pipe, a service manager) it is block buffered, and the output would come late, out
+    of order with stderr, or be lost if the launcher is killed."""
     try:
         stream.write(text)
     except UnicodeEncodeError:
         encoding = getattr(stream, "encoding", None) or "ascii"
         stream.write(text.encode(encoding, errors="replace").decode(encoding))
+    stream.flush()
 
 class DrekarTask(NamedTuple):
     name: str
@@ -206,7 +209,7 @@ class DrekarCore:
                 self._do_start(s)
 
     def process_state_changed(self, process_name, state):
-        print(f"Process changed {process_name} {state}")
+        print(f"Process changed {process_name} {state}", flush=True)
         if self._closed:
             if state == ProcessState.STOPPED:
                 with self._lock:
@@ -287,7 +290,17 @@ class DrekarCore:
             self.cgroup.close()
 
 
+def _task_environment(env):
+    """The environment of a task: env (None for the launcher's environment), with PYTHONUNBUFFERED=1 unless it is
+    set. The task's output goes to a pipe, so a Python program would otherwise buffer it in blocks of several KB;
+    set PYTHONUNBUFFERED to an empty string in the task's environment to keep the buffering."""
+    env = dict(os.environ if env is None else env)
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    return env
+
+
 async def create_subprocess_exec(process, args, env, cwd, launcher_cgroup=None):
+    env = _task_environment(env)
     if sys.platform == "win32":
         job_handle = subprocess_impl_win32.win32_create_job_object()
 
