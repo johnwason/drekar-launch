@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import sys
 import time
-import appdirs
+import platformdirs
 import shutil
 
 if sys.platform == "win32":
@@ -61,7 +61,7 @@ def _assert_proc_returncode(proc):
     assert proc.returncode == 0, f"Process return code is {proc.returncode}"
 
 def _get_logdir_base(name):
-    log_dir = Path(appdirs.user_log_dir(appname="drekar-launch")).joinpath(name)
+    log_dir = Path(platformdirs.user_log_dir(appname="drekar-launch")).joinpath(name)
     print("Log dir is ", log_dir)
     return log_dir
 

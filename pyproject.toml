@@ -3,16 +3,16 @@ requires = ["setuptools", "wheel"]
 
 [project]
 name = "drekar-launch"
-version = "0.1.4"
+version = "0.1.5"
 authors = [
     {name = "John Wason", email = "wason@wasontech.com"}
 ]
 description = "A simple launcher for Robotics applications"
 license = {text = "Apache-2.0"}
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 dependencies = [
     "pyyaml",
-    "appdirs",
+    "platformdirs",
     "drekar-launch-process",
     "jinja2"
 ]
