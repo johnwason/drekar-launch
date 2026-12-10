@@ -21,7 +21,8 @@ import uuid
 import jinja2
 import drekar_launch_process
 
-
+
+
 
 def _echo(text, stream):
     """Write a task's output to the terminal. Characters the terminal's encoding cannot show (for example on a
@@ -34,6 +35,17 @@ def _echo(text, stream):
         encoding = getattr(stream, "encoding", None) or "ascii"
         stream.write(text.encode(encoding, errors="replace").decode(encoding))
     stream.flush()
+
+async def _read_line(stream):
+    """Read a line from a task's output stream. A line longer than the stream's buffer limit (64 KiB) is returned in
+    pieces instead of raising ValueError, which would stop the launcher from reading the task's output. Returns b""
+    at the end of the stream."""
+    try:
+        return await stream.readuntil(b"\n")
+    except asyncio.IncompleteReadError as e:
+        return e.partial
+    except asyncio.LimitOverrunError as e:
+        return await stream.read(max(e.consumed, 1))
 
 class DrekarTask(NamedTuple):
     name: str
@@ -67,9 +79,20 @@ class DrekarProcess:
         self._process = None
         self._term_attempts = 0
         self.screen = parent.screen
-        self.exit_status = -1
-    
+        # None until the task has run and exited
+        self.exit_status = None
+        self._run_done = False
+
+    def _should_stop(self):
+        return not self._keep_going or self.parent.exit_event.is_set()
+
     async def run(self):
+        try:
+            await self._run()
+        finally:
+            self._run_done = True
+
+    async def _run(self):
         s = self.task_launch
         stdout_log_fname = self.log_dir.joinpath(f"{s.name}.log")
         stderr_log_fname = self.log_dir.joinpath(f"{s.name}.stderr.log")
@@ -78,9 +101,9 @@ class DrekarProcess:
                 stderr_log.write(f"Delaying starting {s.name} for {s.start_delay} seconds...\n")
                 with suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self.parent.exit_event.wait(),timeout=s.start_delay)
-                if not self._keep_going:
+                if self._should_stop():
                     return
-            while self._keep_going:
+            while not self._should_stop():
                 try:
                     self.parent.process_state_changed(s.name,ProcessState.START_PENDING)
                     stderr_log.write(f"Starting process {s.name}...\n")
@@ -88,8 +111,8 @@ class DrekarProcess:
                     # print(f"process pid: {self._process.pid}")
                     stderr_log.write(f"Process {s.name} started\n\n")                   
                     self.parent.process_state_changed(s.name,ProcessState.RUNNING)
-                    stdout_read_task = asyncio.ensure_future(self._process.stdout.readline())
-                    stderr_read_task = asyncio.ensure_future(self._process.stderr.readline())
+                    stdout_read_task = asyncio.ensure_future(_read_line(self._process.stdout))
+                    stderr_read_task = asyncio.ensure_future(_read_line(self._process.stderr))
                     while True: #self._keep_going:
                         wait_tasks = list(filter(lambda x: x is not None, [stdout_read_task, stderr_read_task]))
                         if len(wait_tasks) == 0:
@@ -103,7 +126,7 @@ class DrekarProcess:
                                 stderr_text = stderr_line.decode("utf-8", errors="replace")
                                 stderr_log.write(stderr_text)
                                 stderr_log.flush()
-                                stderr_read_task = asyncio.ensure_future(self._process.stderr.readline())
+                                stderr_read_task = asyncio.ensure_future(_read_line(self._process.stderr))
                                 if self.screen:
                                     _echo(f"[{self.task_launch.name}]  " + stderr_text, sys.stderr)
                         if stdout_read_task in done:
@@ -114,7 +137,7 @@ class DrekarProcess:
                                 stdout_text = stdout_line.decode("utf-8", errors="replace")
                                 stdout_log.write(stdout_text)
                                 stdout_log.flush()
-                                stdout_read_task = asyncio.ensure_future(self._process.stdout.readline())
+                                stdout_read_task = asyncio.ensure_future(_read_line(self._process.stdout))
                                 if self.screen:
                                     _echo(f"[{self.task_launch.name}]  " + stdout_text, sys.stdout)
                         if stdout_read_task is None and stderr_read_task is None:
@@ -126,19 +149,32 @@ class DrekarProcess:
                         if self.screen:
                             print(f"[{self.task_launch.name}]  Process {s.name} exited with status {self.exit_status}",file=sys.stderr)
                     self.parent.process_state_changed(s.name,ProcessState.STOPPED)
-                except:
-                    self._process = None
-                    self.parent.process_state_changed(s.name,ProcessState.STOPPED)
+                except Exception:
                     traceback.print_exc()
                     stderr_log.write(f"\nProcess {s.name} error:\n")
                     stderr_log.write(traceback.format_exc())
+                    # Do not leave the task running without anyone reading its output (it would block when the
+                    # pipe is full), and a restart would start a second copy
+                    if self._process is not None:
+                        with suppress(Exception):
+                            self._process.kill()
+                        with suppress(Exception):
+                            await asyncio.wait_for(self._process.wait(), timeout=5)
+                        self.exit_status = self._process.get_exit_status()
+                    self.parent.process_state_changed(s.name,ProcessState.STOPPED)
+                finally:
+                    if self._process is not None:
+                        # Release the task's job object (Windows) or cgroup (Linux). This also stops processes the
+                        # task left behind, as the launcher does on exit.
+                        with suppress(Exception):
+                            self._process.close()
                 self._process = None
                 if s.quit_on_terminate:
                     self.parent.exit_event.set()
                     break
                 if not s.restart:
                     break
-                if self._keep_going:
+                if not self._should_stop():
                     with suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(self.parent.exit_event.wait(), timeout=s.restart_backoff)
 
@@ -148,7 +184,8 @@ class DrekarProcess:
 
     @property
     def stopped(self):
-        return self._process == None
+        # The run coroutine has finished: the task is not running, and will not start or restart
+        return self._run_done
 
     def close(self):
         self._keep_going = False
@@ -160,10 +197,14 @@ class DrekarProcess:
         p = self._process
         if p is None:
             return
-        try:
-            self._process.kill()
-        except:
-            traceback.print_exc()
+        # The process may have exited already
+        with suppress(ProcessLookupError):
+            try:
+                p.kill()
+            except ProcessLookupError:
+                raise
+            except Exception:
+                traceback.print_exc()
 
 class DrekarCore:
     def __init__(self, name, task_launches, exit_event, log_dir, screen, loop):
@@ -281,7 +322,7 @@ class DrekarCore:
         exit_status = 0
         with self._lock:
             for p in self._subprocesses.values():
-                if p.exit_status != 0:
+                if p.exit_status is not None and p.exit_status != 0:
                     exit_status = p.exit_status
         return exit_status
     
@@ -320,7 +361,12 @@ async def create_subprocess_exec(process, args, env, cwd, launcher_cgroup=None):
             stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,\
             env=env, cwd=cwd, close_fds=True, start_new_session=True )
         if sys.platform == "linux" and launcher_cgroup is not None:
-            task_cgroup = launcher_cgroup.create_task_cgroup(process.pid)
+            try:
+                task_cgroup = launcher_cgroup.create_task_cgroup(process.pid)
+            except Exception:
+                # The task is running: keep it, without a cgroup, rather than lose track of it
+                traceback.print_exc()
+                task_cgroup = None
             return DrekarSubprocessImpl(process, task_cgroup = task_cgroup)
         return DrekarSubprocessImpl(process)
 
@@ -606,6 +652,21 @@ if sys.platform == "win32":
 
 if sys.platform == "linux":
 
+    def _rmdir_cgroup(cgroup_path, timeout=2):
+        """Remove a cgroup. After writing cgroup.kill the processes take a moment to exit, and until they have,
+        rmdir fails with EBUSY."""
+        t_end = time.monotonic() + timeout
+        while True:
+            try:
+                cgroup_path.rmdir()
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                if time.monotonic() > t_end:
+                    raise
+                time.sleep(0.05)
+
     class _linux_cgroupv2_launch_scope:
 
         @staticmethod
@@ -678,7 +739,12 @@ if sys.platform == "linux":
                 return _linux_cgroupv2_task_scope(None, task_name, task_pid)
             
             task_cgroup = _linux_cgroupv2_task_scope(self.cgroup_path, task_name, task_pid)
-            task_cgroup.create_task_cgroup()
+            try:
+                task_cgroup.create_task_cgroup()
+            except Exception:
+                with suppress(Exception):
+                    task_cgroup.close()
+                raise
             return task_cgroup
         
         @staticmethod
@@ -692,9 +758,7 @@ if sys.platform == "linux":
                 if cgroup_kill_path.exists():
                     with open(cgroup_kill_path,"w") as f:
                         f.write("1")
-                    pass
-                    time.sleep(0.1)
-                cgroup_path.rmdir()
+                _rmdir_cgroup(cgroup_path)
             except:
                 traceback.print_exc()
                 pass
@@ -746,8 +810,9 @@ if sys.platform == "linux":
             if self.cgroup_path is None:
                 return
             
-            self.task_cgroup_path = self.cgroup_path / f"{self.task_name}.scope"
-            self.task_cgroup_path.mkdir()
+            task_cgroup_path = self.cgroup_path / f"{self.task_name}.scope"
+            task_cgroup_path.mkdir()
+            self.task_cgroup_path = task_cgroup_path
             # Move task to new cgroup
             with open(self.task_cgroup_path / "cgroup.procs","w") as f:
                 f.write(str(self.task_pid))
@@ -758,8 +823,7 @@ if sys.platform == "linux":
                 if task_cgroup_kill_path.exists():
                     with open(task_cgroup_kill_path,"w") as f:
                         f.write("1")
-                    pass
-                self.task_cgroup_path.rmdir()
+                _rmdir_cgroup(self.task_cgroup_path)
                 self.task_cgroup_path = None
 
         def __enter__(self):
@@ -877,13 +941,18 @@ def parse_task_launches_from_yaml_dict(yaml_dict, cwd):
 
 
 class DrekarGui:
+    """A Tk window showing the launch and a "Stop All" button. Tk runs in its own thread, and every Tk call and the
+    release of every Tk object happen in that thread: Tcl objects released by another thread abort the interpreter
+    with "Tcl_AsyncDelete: async handler deleted by the wrong thread" (issue #1). The main thread asks the window to
+    close with a threading.Event, which the Tk thread polls."""
 
     def __init__(self, name, core, exit_event):
         self.name = name
         self.core = core
         self.log_dir = core.log_dir
         self.exit_event = exit_event
-        self.root = None
+        self._close_requested = threading.Event()
+        self._thread = None
 
     def _create_root(self):
         tk = importlib.import_module("tkinter")
@@ -900,41 +969,49 @@ class DrekarGui:
         label = tk.Label(root, fg = "black", justify=tk.LEFT, wraplength=600)
         # Fill window with label
         label.grid(row=0, column=0, sticky=tk.NSEW)
-        # label.grid(row=0, column=0)        
         label.config(text=f"Running Launch:\n{self.name}\n\nLog Directory:\n{self.log_dir}\n\nPress \"Stop All\" to exit\n")
 
         button = tk.Button(root, text="Stop All", command=self._set_exit_event, width=50, height=2)
-        button.grid(row=1, column=0, sticky=tk.S)  
+        button.grid(row=1, column=0, sticky=tk.S)
 
-        root.bind("<<exit>>", self._close)
-
-        self.root = root
+        return root
 
     def _set_exit_event(self):
         self.core.loop.call_soon_threadsafe(self.exit_event.set)
 
     def start(self):
         # run in thread
-        self._thread = threading.Thread(target=self._run)
-        # self._thread.daemon = True
+        self._thread = threading.Thread(target=self._run, name="drekar-launch-gui")
         self._thread.start()
 
     def _run(self):
-        self._create_root()
-        self.root.mainloop()
-        self.root.quit()
-        self.root.tk.quit()
-        # self.root.tk.destroy()
-        self.root = None
-        time.sleep(1)
+        root = None
+        try:
+            root = self._create_root()
 
-    def _close(self, *args):
-        self.root.destroy()
-               
+            def poll_close():
+                if self._close_requested.is_set():
+                    root.quit()
+                else:
+                    root.after(100, poll_close)
+
+            root.after(100, poll_close)
+            root.mainloop()
+        except Exception:
+            # For example no display: the launch keeps running without the window
+            traceback.print_exc()
+        finally:
+            if root is not None:
+                with suppress(Exception):
+                    root.destroy()
+            # Release the Tk objects in this thread
+            root = None
+            gc.collect()
 
     def close(self):
-        self.root.event_generate("<<exit>>")
-        self._thread.join()
+        self._close_requested.set()
+        if self._thread is not None:
+            self._thread.join()
 
 def parse_task_launches_from_jinja2_config(config, config_fname, cwd, extra_process_args):
 
@@ -953,8 +1030,8 @@ def parse_task_launches_from_jinja2_config(config, config_fname, cwd, extra_proc
     vars = dict()
     for a in extra_process_args:
         if a.startswith("--var-"):
-            var_name = a.split("=",1)[0][6:]
-            var_value = a.split("=",1)[1]
+            # --var-name=value; --var-name alone is an empty string
+            var_name, _, var_value = a[6:].partition("=")
             vars[var_name] = var_value
 
     extra_args = {
@@ -979,6 +1056,7 @@ def main():
         return
 
     core = None
+    gui = None
     try:
         parser = argparse.ArgumentParser("drekar-launch")
         parser.add_argument("--config", type=str, default=None, help="Configuration file")
@@ -1036,8 +1114,6 @@ def main():
         #pending = asyncio.all_tasks(loop)
         # pending = asyncio.all_tasks()
         #loop.run_until_complete(asyncio.gather(*pending))
-        if gui is not None:
-            gui.close()
         print("Exiting!")
         exit_status = core.get_exit_status()
         if exit_status != 0:
@@ -1047,6 +1123,9 @@ def main():
         traceback.print_exc()
         raise
     finally:
+        # Close the window even after an error: its thread would keep the launcher from exiting
+        if gui is not None:
+            gui.close()
         if core is not None:
             core.close()
     
