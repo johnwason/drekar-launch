@@ -1,7 +1,7 @@
 # Drekar Launch
 
 `drekar-launch` is a simple tool to launch and manage multiple processes. It is based on the process management code
-extracted from the `pyri-core` module, part of the PyRI Open-Source Teach Pendant
+extracted from the `pyri-core` module, part of the PyRI Robotics Programming Environment
 
 `drekar-launch` has a similar goal to `roslaunch`, but
 designed to be simpler and independent of ROS. It also has improvements in handling Windows process management
